@@ -131,6 +131,43 @@ TG_API_ID = os.getenv("TELEGRAM_API_ID", os.getenv("TG_API_ID", ""))
 TG_API_HASH = os.getenv("TELEGRAM_API_HASH", os.getenv("TG_API_HASH", ""))
 TG_SESSION = os.getenv("TELEGRAM_SESSION", os.getenv("TG_SESSION", ""))
 
+# Obunachilar uchun alohida Telegram akkauntlar. OBUNA1=Telegram user ID,
+# TELEGRAM_API_ID1 / TELEGRAM_API_HASH1 / TELEGRAM_SESSION1 shu egaga tegishli.
+def _load_subscriber_accounts() -> dict[int, dict[str, str]]:
+    result = {}
+    pattern = re.compile(r"^OBUNA(\d+)$")
+    for key, value in os.environ.items():
+        match = pattern.match(key)
+        if not match or not (value or "").strip():
+            continue
+        n = int(match.group(1))
+        if n < 1:
+            continue
+        uid = (value or "").strip()
+        try:
+            uid = str(int(uid))
+        except ValueError:
+            logger.error("ENV %s noto'g'ri: Telegram user ID butun son bo'lishi kerak", key)
+            continue
+        api_id = os.getenv(f"TELEGRAM_API_ID{n}", "").strip()
+        api_hash = os.getenv(f"TELEGRAM_API_HASH{n}", "").strip()
+        session = os.getenv(f"TELEGRAM_SESSION{n}", "").strip()
+        if not (api_id and api_hash and session):
+            logger.warning("OBUNA%s (%s) uchun API_ID/API_HASH/SESSION to'liq emas", n, uid)
+            continue
+        if int(uid) in ADMIN_IDS:
+            logger.warning("OBUNA%s admin ID bilan to'qnashdi; subscriber sifatida ro'yxatga olinmadi", n)
+            continue
+        result[int(uid)] = {"number": n, "api_id": api_id, "api_hash": api_hash,
+                            "session": session, "client_idx": 1000 + n}
+    return result
+
+SUBSCRIBER_ACCOUNTS = _load_subscriber_accounts()
+SUBSCRIBER_IDS = set(SUBSCRIBER_ACCOUNTS)
+
+def subscriber_for_user(user_id: int):
+    return SUBSCRIBER_ACCOUNTS.get(int(user_id))
+
 
 def _collect_extra_tg_accounts() -> dict:
     """Qo'shimcha Telegram akkauntlar (2, 3, 4, ...): TG_SESSION_2, TG_SESSION_3 ...
@@ -223,7 +260,7 @@ GITHUB_DATA_DIR = os.getenv("GITHUB_DATA_DIR", "bot_data").strip().strip("/")
 # (Ko'p hostinglar, jumladan Render'ning o'z Postgres qo'shimchasi ham, shu
 # DATABASE_URL nomini avtomatik beradi — shuning uchun ikkala nom ham
 # qo'llab-quvvatlanadi.)
-NEON_DATABASE_URL = os.getenv("DATABASE_URL", "") or os.getenv("NEON_DATABASE_URL", "")
+NEON_DATABASE_URL = os.getenv("NEON_DATABASE_URL", "").strip() or os.getenv("DATABASE_URL", "").strip()
 USE_NEON = bool(NEON_DATABASE_URL)
 _neon_table_ready = False
 
@@ -249,7 +286,6 @@ def _neon_connect():
             NEON_DATABASE_URL,
             connect_timeout=8,
             keepalives=1, keepalives_idle=30, keepalives_interval=10, keepalives_count=3,
-            options="-c statement_timeout=15000",
         )
         conn.autocommit = True   # ochiq (idle-in-transaction) tranzaksiya qolmasin
         return conn

@@ -17,3 +17,47 @@ Telegramda `/developer` (faqat ADMIN_IDS).
 
 ## Test
 `python -m unittest discover tests`
+
+
+## Obunachilar uchun alohida reklama akkauntlari
+
+Bot egasi/adminlar `ADMIN_IDS` orqali belgilanadi. Ular `/developer` orqali barcha mavjud boshqaruv funksiyalaridan foydalanadi va reklama yuborishda asosiy `TELEGRAM_SESSION` ishlatiladi.
+
+Har bir obunachi uchun alohida ENV juftligi kiriting (raqamlar 1 dan boshlanadi):
+
+```env
+ADMIN_IDS=123456789,987654321
+TELEGRAM_API_ID=123456
+TELEGRAM_API_HASH=admin_api_hash
+TELEGRAM_SESSION=admin_string_session
+
+OBUNA1=8265468282
+TELEGRAM_API_ID1=111111
+TELEGRAM_API_HASH1=subscriber1_api_hash
+TELEGRAM_SESSION1=subscriber1_string_session
+
+OBUNA2=123123123
+TELEGRAM_API_ID2=222222
+TELEGRAM_API_HASH2=subscriber2_api_hash
+TELEGRAM_SESSION2=subscriber2_string_session
+```
+
+`OBUNA1` qiymati obunachining Telegram user ID raqami bo'lishi shart. Har bir obunachi uchun `API_ID`, `API_HASH` va `SESSION` uchalasi ham to'liq kiritiladi. Obunachining Telethon sessiyasidagi `get_me().id` qiymati `OBUNA(n)` bilan aynan mos kelishi tekshiriladi; mos kelmasa xizmat ochilmaydi.
+
+Obunachilar botda faqat `/reklama` buyrug'ini oladi. Ularning reklamasi faqat o'z akkaunti bilan yuboriladi va ular faqat o'z reklamalarini ko'rishi/boshqarishi mumkin. `/developer` va boshqa admin bo'limlariga kirish berilmaydi. Adminlar barcha reklamalarni ko'radi va boshqaradi. Eski saqlangan reklamalarda `account_idx` bo'lmasa, ular asosiy admin akkauntiga (`TELEGRAM_SESSION`) tegishli deb olinadi.
+
+**Xavfsizlik:** SESSION/API qiymatlarini GitHub'ga yoki chatga yubormang. Ularni faqat Render Environment Variables yoki himoyalangan `.env` ichida saqlang.
+
+
+## OBUNA(n) — 30 kunlik obuna boshqaruvi
+
+`/developer` menyusida **👤 OBUNA boshqaruvi** bo'limi mavjud:
+
+- **Obuna qo'shish**: Render servis tanlanadi, so'ng Telegram ID, `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`, `TELEGRAM_SESSION` kiritiladi. Tizim keyingi bo'sh raqamni aniqlab `OBUNA<N>` va mos credential ENV'larini Render API orqali qo'shadi hamda deploy boshlaydi.
+- **Obunaga ruxsat / obunachilar**: faolligi 🟢, pauzasi ⏸ yoki faolsizligi 🔴 belgilar bilan ko'rsatiladi.
+- **Faollashtirish**: muddatni yangidan 30 kunga o'rnatadi.
+- **Faolsizlantirish**: muddatni 0 ga tushiradi.
+- **To'xtatish / davom ettirish**: qolgan soniyalarni saqlaydi va keyin shu muddatdan davom ettiradi.
+- **Obunalar hisobi**: barcha ro'yxatdagi obunachilar va qolgan kunlarini ko'rsatadi.
+
+Obunachi `OBUNA<N>` ENV'larida to'liq MTProto credential'lariga ega bo'lsa ham, obuna holati `active` bo'lmaguncha `/reklama` ishlata olmaydi. Obuna holati `app_data.json` persistent storage'ida saqlanadi. Render ENV qiymatlari Telegram chatiga qayta chiqarilmaydi.

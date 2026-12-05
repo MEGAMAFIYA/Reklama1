@@ -82,6 +82,11 @@ def _get_account(idx: int) -> dict:
     for acc in accounts():
         if acc["idx"] == idx:
             return acc
+    # Subscriber sessions are deliberately excluded from accounts()/group tools.
+    for acc in getattr(config, "SUBSCRIBER_ACCOUNTS", {}).values():
+        if int(acc.get("client_idx", -1)) == int(idx):
+            return {"idx": idx, "api_id": acc["api_id"], "api_hash": acc["api_hash"],
+                    "session": acc["session"]}
     raise RuntimeError(f"{idx}-akkaunt sozlanmagan.")
 
 

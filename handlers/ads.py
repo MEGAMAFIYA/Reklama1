@@ -12,7 +12,7 @@ Xabar BOT nomidan emas, ulangan Telegram AKKAUNT (Telethon StringSession:
 TG_API_ID / TG_API_HASH / TG_SESSION — telegram_mtproto.py) nomidan yuboriladi.
 Oddiy akkaunt xabar ostiga tugma qo'sha olmaydi, shuning uchun yuborish INLINE
 orqali amalga oshadi: akkaunt "@Bot ad:<id>" inline so'rovini bajaradi, bot
-(handlers/inline_query.py > on_inline_ad_query) reklama matni va "🤖 Talaba AI"
+(handlers/ads.py > on_inline_ad_query) reklama matni va "🚕 TEZ TAXI"
 tugmasi bilan natija qaytaradi, akkaunt uni guruhga yuboradi. Natijada xabar
 akkauntdan ("via @Bot" belgisi bilan) chiqadi va ostida botga o'tish tugmasi bo'ladi.
 
@@ -30,6 +30,7 @@ xabardor qilinadi — bot behuda har daqiqada xato olib turmaydi.
 
 import asyncio
 import html
+import io
 import logging
 import re
 import uuid
@@ -50,10 +51,11 @@ MAX_SEC = 5                  # soniya (1..5) — "tez" rejim
 MAX_TEXT_LEN = 4096          # Telegram bitta xabar chegarasi
 MAX_FAILURES = 5             # ketma-ket shuncha xatodan keyin reklama to'xtatiladi
 RESTART_FIRST_DELAY_SEC = 60  # qayta ishga tushgandan keyin birinchi yuborishgacha (maks.)
-BUTTON_LABEL = "🤖 Talaba AI"
+BUTTON_LABEL = "🚕 TEZ TAXI"
+BUTTON_URL = "https://t.me/TEZ_TAXI_SMS_BOT"
 
 ACTIONS = {"ads", "adsadd", "adsview", "adsdel", "adsdelyes", "adsmin", "adssec", "adsok",
-           "adsedit", "adseditf", "adseditmin", "adseditsec", "adspause", "adsplay"}
+           "adsedit", "adseditf", "adseditmin", "adseditsec", "adspause", "adsplay", "adsskipphoto"}
 
 # Bu xatolar takrorlanmaydi — yuborishning o'zi imkonsiz bo'lib qolgan (Telethon
 # xato klasslari nomi bo'yicha tekshiriladi: Telethon testlarda bo'lmasligi mumkin).
@@ -67,7 +69,8 @@ _WAIT_ERRORS = {"FloodWaitError", "SlowModeWaitError"}
 
 # Hozirgi ulangan akkaunt ID si (inline so'rovni faqat shu akkaunt/adminlar bajara olsin).
 _session_user_id: int | None = None
-_session_user_idx: int | None = None  # _session_user_id qaysi akkauntga tegishli (asosiy akkaunt almashsa yangilanadi)
+_session_user_idx: int | None = None
+_session_users: dict[int, int] = {}  # _session_user_id qaysi akkauntga tegishli (asosiy akkaunt almashsa yangilanadi)
 
 _tasks: dict[str, asyncio.Task] = {}
 
@@ -146,9 +149,8 @@ def _back(callback_data: str) -> InlineKeyboardMarkup:
 
 def build_markup() -> InlineKeyboardMarkup:
     """Guruhga yuborilgan reklama ostidagi 'botga o'tish' tugmasi."""
-    from handlers import mention_dispatch  # kech import: haqiqiy username post_init'da o'rnatiladi
     return InlineKeyboardMarkup([[
-        InlineKeyboardButton(BUTTON_LABEL, url=f"https://t.me/{mention_dispatch.get_bot_username()}")
+        InlineKeyboardButton(BUTTON_LABEL, url=BUTTON_URL)
     ]])
 
 
@@ -177,8 +179,18 @@ def describe_error(exc: Exception) -> str:
 # Ekranlar
 # ============================================================
 
-def menu_text() -> str:
-    ads = storage.get_ads()
+def _visible_ads(user_id: int | None):
+    if user_id is None or user_id in config.ADMIN_IDS:
+        return storage.get_ads()
+    return [a for a in storage.get_ads() if int(a.get("created_by", 0)) == int(user_id or 0)]
+
+
+def _owns_ad(user_id: int | None, ad: dict | None) -> bool:
+    return bool(ad and (user_id is None or user_id in config.ADMIN_IDS or int(ad.get("created_by", 0)) == int(user_id or 0)))
+
+
+def menu_text(user_id: int | None = None) -> str:
+    ads = _visible_ads(user_id)
     lines = ["📢 <b>Reklama</b>\n"]
     if not telegram_mtproto.is_configured():
         lines.append(
@@ -205,9 +217,9 @@ def menu_text() -> str:
     return "\n".join(lines)
 
 
-def menu_keyboard() -> InlineKeyboardMarkup:
+def menu_keyboard(user_id: int | None = None) -> InlineKeyboardMarkup:
     rows = []
-    for ad in storage.get_ads():
+    for ad in _visible_ads(user_id):
         paused = bool(ad.get("paused"))
         label = f"{'⏸' if paused else '📍'} {ad.get('chat_title') or ad['chat_id']} · {interval_short(ad)}"
         toggle = (InlineKeyboardButton("▶️", callback_data=f"dev:adsplay:{ad['id']}") if paused
@@ -260,6 +272,21 @@ def text_prompt_text(chat_title: str) -> str:
     )
 
 
+def photo_prompt_text() -> str:
+    return (
+        "🖼 <b>Reklama rasmi</b>\n\n"
+        "Matn bilan birga yuboriladigan rasmni jo'nating. "
+        "Agar rasm kerak bo'lmasa, <b>Rasmsiz davom etish</b> tugmasini bosing."
+    )
+
+
+def photo_prompt_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("➡️ Rasmsiz davom etish", callback_data="dev:adsskipphoto")],
+        [InlineKeyboardButton("⬅️ Orqaga", callback_data="dev:ads")],
+    ])
+
+
 def minutes_prompt_text() -> str:
     return (
         "➕ <b>Reklama qo'shish</b> — 3/3\n\n"
@@ -286,7 +313,8 @@ def confirm_text(action: dict) -> str:
         "✅ <b>Tasdiqlang</b>\n\n"
         f"📍 Guruh: <b>{_esc(action['chat_title'])}</b> (<code>{action['chat_id']}</code>)\n"
         f"⏱ Interval: <b>{interval_label(action)}</b>\n\n"
-        f"💬 Matn:\n{_esc(_preview(action['text'], 600))}\n\n"
+        f"💬 Matn:\n{_esc(_preview(action['text'], 600))}\n"
+        + ("🖼 Rasm: biriktirilgan\n" if action.get("photo_file_id") else "🖼 Rasm: yo'q\n") + "\n"
         "Tasdiqlasangiz, birinchi xabar <b>darhol</b> yuboriladi, keyin "
         f"{interval_label(action)} takrorlanadi."
     )
@@ -410,20 +438,20 @@ def _candidates(ref) -> list:
 _DIALOGS_REWARM_SEC = 300
 
 
-async def _account_client():
-    """👑 Asosiy akkaunt clienti (reklama va boshqa oddiy funksiyalar shuni ishlatadi)."""
+async def _account_client(account_idx: int | None = None):
+    """Admin uchun asosiy, obunachi uchun faqat o'ziga biriktirilgan client."""
     global _session_user_id, _session_user_idx
-    if not telegram_mtproto.is_configured():
-        raise AdAccountError("Akkaunt ulanmagan: TG_API_ID, TG_API_HASH va TG_SESSION sozlang.")
+    idx = int(account_idx or 1)
+    if idx == 1 and not telegram_mtproto.is_configured():
+        raise AdAccountError("Akkaunt ulanmagan: TELEGRAM_API_ID, TELEGRAM_API_HASH va TELEGRAM_SESSION sozlang.")
     try:
-        client = await telegram_mtproto.get_client()
+        client = await (telegram_mtproto.get_client() if idx == 1 else telegram_mtproto.get_client(idx))
     except RuntimeError as exc:
         raise AdAccountError(str(exc)) from exc
-    primary = telegram_mtproto.primary_index()
-    if _session_user_id is None or _session_user_idx != primary:
-        me = await client.get_me()
-        _session_user_id = int(me.id)
-        _session_user_idx = primary
+    me = await client.get_me()
+    _session_users[int(me.id)] = idx
+    if idx == (telegram_mtproto.primary_index() or 1):
+        _session_user_id, _session_user_idx = int(me.id), idx
     return client
 
 
@@ -458,7 +486,7 @@ async def _resolve_entity(client, ref):
     )
 
 
-async def check_group(raw: str):
+async def check_group(raw: str, account_idx: int | None = None):
     """Guruhni AKKAUNT orqali tekshiradi. Qaytaradi: (chat, None) yoki (None, xato_matni)."""
     ref = parse_chat_ref(raw)
     if ref is None:
@@ -467,7 +495,8 @@ async def check_group(raw: str):
             "yoki <code>@username</code> yuboring."
         )
     try:
-        client = await _account_client()
+        client = await (_account_client() if account_idx is None or int(account_idx) == 1
+                        else _account_client(account_idx))
         entity = await _resolve_entity(client, ref)
     except Exception as exc:
         logger.info("📢 Guruhni tekshirishda xato: ref=%s, %s: %s", ref, type(exc).__name__, exc)
@@ -485,12 +514,20 @@ async def check_group(raw: str):
 # Yuborish va fon rejasi
 # ============================================================
 
-async def send_ad(ad: dict):
-    """Reklamani guruhga AKKAUNT nomidan yuboradi: akkaunt "@Bot ad:<id>" inline natijasini
-    guruhga yuboradi — shu tufayli xabar ostida botga o'tish tugmasi bo'ladi."""
+async def send_ad(ad: dict, application=None):
+    """Rasm bo'lsa avval Telegram user akkaunti orqali rasmni guruhga yuklaydi,
+    so'ng matn + bot tugmasini inline natija orqali yuboradi. Rasmsiz eski oqim saqlanadi."""
     from handlers import mention_dispatch
-    client = await _account_client()
+    ad_account_idx = int(ad.get("account_idx", 1))
+    client = await (_account_client() if ad_account_idx == 1 else _account_client(ad_account_idx))
     entity = await _resolve_entity(client, int(ad["chat_id"]))
+    if ad.get("photo_file_id"):
+        if application is None:
+            raise RuntimeError("Rasmni yuklash uchun bot application konteksti topilmadi.")
+        tg_file = await application.bot.get_file(ad["photo_file_id"])
+        photo_bytes = await tg_file.download_as_bytearray()
+        await client.send_file(entity, file=io.BytesIO(bytes(photo_bytes)),
+                               file_name="tez_taxi_reklama.jpg")
     results = await client.inline_query(mention_dispatch.get_bot_username(), f"ad:{ad['id']}", entity=entity)
     if not results:
         raise RuntimeError("Bot reklama uchun inline natija qaytarmadi (bot ishlayaptimi / inline yoqilganmi?).")
@@ -504,7 +541,15 @@ async def on_inline_ad_query(update, context):
     ad_id = inline.query.strip()[3:].strip()
     ad = storage.get_ad(ad_id)
     uid = getattr(inline.from_user, "id", None)
-    allowed = uid in config.ADMIN_IDS or (_session_user_id is not None and uid == _session_user_id)
+    expected_idx = int(ad.get("account_idx", 1)) if ad else None
+    allowed_idx = _session_users.get(int(uid)) if uid is not None else None
+    if uid is not None and _session_user_id == int(uid):
+        allowed_idx = _session_user_idx or expected_idx
+    legacy_session_owner = (uid is not None and _session_user_id == int(uid)
+                            and expected_idx == (_session_user_idx or 1))
+    allowed = (uid in config.ADMIN_IDS and ad and expected_idx == 1) or legacy_session_owner or (
+        allowed_idx is not None and allowed_idx == expected_idx and ad and int(ad.get("created_by", 0)) == int(uid)
+    )
     if not ad or not allowed:
         await inline.answer([], cache_time=0, is_personal=True)
         return
@@ -533,7 +578,7 @@ async def _stop_with_notice(application, ad: dict, reason: str):
                 "⛔ <b>Reklama avtomatik to'xtatildi</b>\n\n"
                 f"📍 Guruh: <b>{_esc(ad.get('chat_title') or '—')}</b> (<code>{ad['chat_id']}</code>)\n"
                 f"Sabab: {_esc(reason)}\n\n"
-                "Muammo hal bo'lgach, /developer → 📢 Reklama orqali qaytadan qo'shing."
+                "Muammo hal bo'lgach, /reklama yoki /developer → 📢 Reklama orqali qaytadan qo'shing."
             ),
             parse_mode="HTML",
         )
@@ -552,7 +597,7 @@ async def _ad_loop(application, ad_id: str, first_delay: float):
         if ad.get("paused"):
             return  # ⏸ pauzaga qo'yilgan — ▶️ bosilganda qayta ishga tushiriladi
         try:
-            await send_ad(ad)
+            await send_ad(ad, application)
             failures = 0
             delay = interval_seconds(ad)
         except asyncio.CancelledError:
@@ -616,16 +661,18 @@ def resume_ad(application, ad_id: str) -> dict | None:
 
 
 async def activate(application, *, chat_id: int, chat_title: str, text: str,
-                   interval_min: int, created_by: int, interval_sec: int | None = None) -> dict:
+                   interval_min: int, created_by: int, interval_sec: int | None = None,
+                   account_idx: int | None = None, photo_file_id: str | None = None) -> dict:
     """Reklamani saqlaydi, birinchi xabarni DARHOL yuboradi (shu bilan guruh/huquq ham
     tekshiriladi) va takroriy yuborishni boshlaydi. Birinchi yuborish muvaffaqiyatsiz
     bo'lsa — reklama o'chiriladi (hech narsa qolmaydi) va xato ko'tariladi.
     (Inline handler reklamani storage'dan o'qiydi, shuning uchun avval saqlanadi.)"""
-    if len(storage.get_ads()) >= storage.MAX_ADS:
+    if len([a for a in storage.get_ads() if int(a.get("created_by", 0)) == int(created_by)]) >= storage.MAX_ADS:
         raise ValueError(f"Faol reklamalar soni chegarasi ({storage.MAX_ADS}) to'lgan.")
-    ad = storage.add_ad(chat_id, chat_title, text, interval_min, created_by, interval_sec=interval_sec)
+    ad = storage.add_ad(chat_id, chat_title, text, interval_min, created_by,
+                        interval_sec=interval_sec, account_idx=account_idx, photo_file_id=photo_file_id)
     try:
-        await send_ad(ad)
+        await send_ad(ad, application)
     except BaseException:
         storage.remove_ad(ad["id"])
         raise
@@ -641,14 +688,16 @@ async def handle_dev_callback(action, parts, update, context, query, DEV_MENU, D
     from handlers import developer as dev
 
     edit = dev._safe_edit_query
+    user_id = getattr(getattr(update, "effective_user", None), "id", None)
+    account_idx = context.user_data.get("ad_account_idx")
 
     if action == "ads":
         context.user_data.pop("dev_action", None)
-        await edit(query, menu_text(), reply_markup=menu_keyboard(), parse_mode="HTML")
+        await edit(query, menu_text(user_id), reply_markup=menu_keyboard(user_id), parse_mode="HTML")
         return DEV_MENU
 
     if action == "adsadd":
-        if len(storage.get_ads()) >= storage.MAX_ADS:
+        if len(_visible_ads(user_id)) >= storage.MAX_ADS:
             await edit(
                 query, f"⚠️ Faol reklamalar soni chegarasi ({storage.MAX_ADS}) to'lgan.",
                 reply_markup=_back("dev:ads"), parse_mode="HTML",
@@ -661,6 +710,8 @@ async def handle_dev_callback(action, parts, update, context, query, DEV_MENU, D
     if action == "adsedit":
         context.user_data.pop("dev_action", None)
         ad = storage.get_ad(parts[2]) if len(parts) > 2 else None
+        if not _owns_ad(user_id, ad):
+            ad = None
         if not ad:
             await edit(query, "⚠️ Bu reklama topilmadi (o'chirilgan bo'lishi mumkin).",
                        reply_markup=_back("dev:ads"), parse_mode="HTML")
@@ -672,6 +723,8 @@ async def handle_dev_callback(action, parts, update, context, query, DEV_MENU, D
         ad_id = parts[2] if len(parts) > 2 else ""
         field = parts[3] if len(parts) > 3 else ""
         ad = storage.get_ad(ad_id)
+        if not _owns_ad(user_id, ad):
+            ad = None
         if not ad or field not in ("text", "group", "min"):
             await edit(query, "⚠️ Bu reklama topilmadi (o'chirilgan bo'lishi mumkin).",
                        reply_markup=_back("dev:ads"), parse_mode="HTML")
@@ -694,6 +747,8 @@ async def handle_dev_callback(action, parts, update, context, query, DEV_MENU, D
         except (IndexError, ValueError):
             minutes = 0
         ad = storage.get_ad(ad_id)
+        if not _owns_ad(user_id, ad):
+            ad = None
         if not ad:
             await edit(query, "⚠️ Bu reklama topilmadi (o'chirilgan bo'lishi mumkin).",
                        reply_markup=_back("dev:ads"), parse_mode="HTML")
@@ -711,6 +766,8 @@ async def handle_dev_callback(action, parts, update, context, query, DEV_MENU, D
     if action == "adsview":
         context.user_data.pop("dev_action", None)
         ad = storage.get_ad(parts[2]) if len(parts) > 2 else None
+        if not _owns_ad(user_id, ad):
+            ad = None
         if not ad:
             await edit(query, "⚠️ Bu reklama topilmadi (o'chirilgan bo'lishi mumkin).",
                        reply_markup=_back("dev:ads"), parse_mode="HTML")
@@ -723,7 +780,10 @@ async def handle_dev_callback(action, parts, update, context, query, DEV_MENU, D
         context.user_data.pop("dev_action", None)
         ad_id = parts[2] if len(parts) > 2 else ""
         from_view = len(parts) > 3 and parts[3] == "v"
-        if not storage.get_ad(ad_id):
+        existing = storage.get_ad(ad_id)
+        if not _owns_ad(user_id, existing):
+            existing = None
+        if not existing:
             await edit(query, "⚠️ Bu reklama topilmadi (o'chirilgan bo'lishi mumkin).",
                        reply_markup=_back("dev:ads"), parse_mode="HTML")
             return DEV_MENU
@@ -737,11 +797,14 @@ async def handle_dev_callback(action, parts, update, context, query, DEV_MENU, D
             await edit(query, note + "\n\n" + view_text(ad),
                        reply_markup=view_keyboard(ad_id, bool(ad.get("paused"))), parse_mode="HTML")
         else:
-            await edit(query, note + "\n\n" + menu_text(), reply_markup=menu_keyboard(), parse_mode="HTML")
+            await edit(query, note + "\n\n" + menu_text(user_id), reply_markup=menu_keyboard(user_id), parse_mode="HTML")
         return DEV_MENU
 
     if action == "adsdel":
         ad_id = parts[2] if len(parts) > 2 else ""
+        if not _owns_ad(user_id, storage.get_ad(ad_id)):
+            await edit(query, "🚫 Bu reklamga ruxsatingiz yo'q.", reply_markup=_back("dev:ads"), parse_mode="HTML")
+            return DEV_MENU
         await edit(
             query,
             "🗑 <b>Reklamani to'xtatish</b>\n\nReklama o'chiriladi va guruhga boshqa yuborilmaydi. Davom etasizmi?",
@@ -755,19 +818,34 @@ async def handle_dev_callback(action, parts, update, context, query, DEV_MENU, D
 
     if action == "adsdelyes":
         ad_id = parts[2] if len(parts) > 2 else ""
+        if not _owns_ad(user_id, storage.get_ad(ad_id)):
+            await edit(query, "🚫 Bu reklamga ruxsatingiz yo'q.", reply_markup=_back("dev:ads"), parse_mode="HTML")
+            return DEV_MENU
         stop_task(ad_id)
         storage.remove_ad(ad_id)
-        await edit(query, "✅ Reklama to'xtatildi va o'chirildi.\n\n" + menu_text(),
-                   reply_markup=menu_keyboard(), parse_mode="HTML")
+        await edit(query, "✅ Reklama to'xtatildi va o'chirildi.\n\n" + menu_text(user_id),
+                   reply_markup=menu_keyboard(user_id), parse_mode="HTML")
         return DEV_MENU
+
+    if action == "adsskipphoto":
+        pending = context.user_data.get("dev_action") or {}
+        if pending.get("type") != "ads_photo":
+            await edit(query, "⚠️ Reklama sessiyasi topilmadi. Qaytadan boshlang.",
+                       reply_markup=_back("dev:ads"), parse_mode="HTML")
+            return DEV_MENU
+        pending["type"] = "ads_minutes"
+        pending.pop("photo_file_id", None)
+        context.user_data["dev_action"] = pending
+        await edit(query, minutes_prompt_text(), reply_markup=minutes_keyboard(), parse_mode="HTML")
+        return DEV_WAIT_TEXT
 
     if action in ("adsmin", "adssec"):
         unit = "sec" if action == "adssec" else "min"
         lo, hi = (MIN_SEC, MAX_SEC) if unit == "sec" else (MIN_INTERVAL, MAX_INTERVAL)
         pending = context.user_data.get("dev_action") or {}
         if pending.get("type") != "ads_minutes":
-            await edit(query, "⚠️ Reklama sessiyasi topilmadi. Qaytadan boshlang.\n\n" + menu_text(),
-                       reply_markup=menu_keyboard(), parse_mode="HTML")
+            await edit(query, "⚠️ Reklama sessiyasi topilmadi. Qaytadan boshlang.\n\n" + menu_text(user_id),
+                       reply_markup=menu_keyboard(user_id), parse_mode="HTML")
             return DEV_MENU
         try:
             minutes = int(parts[2])
@@ -786,7 +864,7 @@ async def handle_dev_callback(action, parts, update, context, query, DEV_MENU, D
         pending = context.user_data.pop("dev_action", None) or {}
         if pending.get("type") != "ads_confirm":
             await edit(query, "⚠️ Reklama sessiyasi topilmadi (allaqachon tasdiqlangan bo'lishi mumkin).\n\n"
-                       + menu_text(), reply_markup=menu_keyboard(), parse_mode="HTML")
+                       + menu_text(user_id), reply_markup=menu_keyboard(user_id), parse_mode="HTML")
             return DEV_MENU
         import cancel_registry
         await edit(query, "⏳ Guruh tekshirilmoqda va birinchi xabar yuborilmoqda...",
@@ -798,6 +876,8 @@ async def handle_dev_callback(action, parts, update, context, query, DEV_MENU, D
                 text=pending["text"], interval_min=pending["interval_min"],
                 interval_sec=pending.get("interval_sec"),
                 created_by=update.effective_user.id,
+                account_idx=account_idx or 1,
+                photo_file_id=pending.get("photo_file_id"),
             )
         except Exception as exc:
             logger.warning("📢 Reklamani faollashtirib bo'lmadi: %s: %s", type(exc).__name__, exc)
@@ -812,8 +892,8 @@ async def handle_dev_callback(action, parts, update, context, query, DEV_MENU, D
             query,
             "✅ <b>Reklama faollashtirildi.</b>\n\n"
             f"Birinchi xabar <b>{_esc(ad['chat_title'])}</b> guruhiga yuborildi. "
-            f"Keyingilari {interval_label(ad)} yuboriladi.\n\n" + menu_text(),
-            reply_markup=menu_keyboard(), parse_mode="HTML",
+            f"Keyingilari {interval_label(ad)} yuboriladi.\n\n" + menu_text(user_id),
+            reply_markup=menu_keyboard(user_id), parse_mode="HTML",
         )
         return DEV_MENU
 
@@ -826,13 +906,19 @@ async def handle_dev_text(action, update, context, DEV_MENU, DEV_WAIT_TEXT):
 
     edit_menu = dev._edit_menu
     kind = action.get("type")
+    user_id = getattr(getattr(update, "effective_user", None), "id", None)
+    account_idx = context.user_data.get("ad_account_idx")
+    if action.get("ad_id") and not _owns_ad(user_id, storage.get_ad(action.get("ad_id"))):
+        context.user_data.pop("dev_action", None)
+        await edit_menu(context, "🚫 Bu reklamga ruxsatingiz yo'q.", menu_keyboard(user_id))
+        return DEV_MENU
     message = update.message
     raw = (message.text or "").strip()
 
     if kind == "ads_edit_text":
         ad = storage.get_ad(action.get("ad_id"))
         if not ad:
-            await edit_menu(context, "⚠️ Bu reklama topilmadi (o'chirilgan bo'lishi mumkin).\n\n" + menu_text(), menu_keyboard())
+            await edit_menu(context, "⚠️ Bu reklama topilmadi (o'chirilgan bo'lishi mumkin).\n\n" + menu_text(user_id), menu_keyboard(user_id))
             return DEV_MENU
         if not raw:
             context.user_data["dev_action"] = action
@@ -853,9 +939,9 @@ async def handle_dev_text(action, update, context, DEV_MENU, DEV_WAIT_TEXT):
     if kind == "ads_edit_group":
         ad = storage.get_ad(action.get("ad_id"))
         if not ad:
-            await edit_menu(context, "⚠️ Bu reklama topilmadi (o'chirilgan bo'lishi mumkin).\n\n" + menu_text(), menu_keyboard())
+            await edit_menu(context, "⚠️ Bu reklama topilmadi (o'chirilgan bo'lishi mumkin).\n\n" + menu_text(user_id), menu_keyboard(user_id))
             return DEV_MENU
-        chat, error = await check_group(raw)
+        chat, error = await check_group(raw, account_idx)
         if error:
             await edit_menu(context, f"⚠️ <code>{_esc(raw[:40])}</code>: {error}\n\n" + edit_group_prompt(ad),
                             _edit_cancel(ad["id"]))
@@ -870,7 +956,7 @@ async def handle_dev_text(action, update, context, DEV_MENU, DEV_WAIT_TEXT):
     if kind == "ads_edit_min":
         ad = storage.get_ad(action.get("ad_id"))
         if not ad:
-            await edit_menu(context, "⚠️ Bu reklama topilmadi (o'chirilgan bo'lishi mumkin).\n\n" + menu_text(), menu_keyboard())
+            await edit_menu(context, "⚠️ Bu reklama topilmadi (o'chirilgan bo'lishi mumkin).\n\n" + menu_text(user_id), menu_keyboard(user_id))
             return DEV_MENU
         parsed = parse_interval(raw)
         if not parsed:
@@ -888,7 +974,7 @@ async def handle_dev_text(action, update, context, DEV_MENU, DEV_WAIT_TEXT):
         return DEV_MENU
 
     if kind == "ads_group":
-        chat, error = await check_group(raw)
+        chat, error = await check_group(raw, account_idx)
         if error:
             # Kiritilgan qiymat ham ko'rsatiladi: xato matni avvalgisi bilan bir xil bo'lsa,
             # Telegram "message is not modified" deb xabarni yangilamay qo'yadi (qotib qolgandek ko'rinadi).
@@ -918,12 +1004,23 @@ async def handle_dev_text(action, update, context, DEV_MENU, DEV_WAIT_TEXT):
         # text_html: admin yozgan qalin/kursiv/havola formatlarini HTML ko'rinishida saqlaydi
         # (<, >, & belgilari o'zi escape qilinadi, shuning uchun parse_mode="HTML" xavfsiz).
         context.user_data["dev_action"] = {
-            "type": "ads_minutes",
+            "type": "ads_photo",
             "chat_id": action["chat_id"],
             "chat_title": action["chat_title"],
             "text": message.text_html,
         }
-        await edit_menu(context, minutes_prompt_text(), minutes_keyboard())
+        await edit_menu(context, photo_prompt_text(), photo_prompt_keyboard())
+        return DEV_WAIT_TEXT
+
+    if kind == "ads_photo":
+        if not getattr(message, "photo", None):
+            context.user_data["dev_action"] = action
+            await edit_menu(context, "⚠️ Iltimos, rasmni Telegram orqali yuboring yoki rasmsiz davom etish tugmasini bosing.\n\n" + photo_prompt_text(), photo_prompt_keyboard())
+            return DEV_WAIT_TEXT
+        action["photo_file_id"] = message.photo[-1].file_id
+        action["type"] = "ads_minutes"
+        context.user_data["dev_action"] = action
+        await edit_menu(context, "✅ Rasm qabul qilindi.\n\n" + minutes_prompt_text(), minutes_keyboard())
         return DEV_WAIT_TEXT
 
     if kind == "ads_minutes":

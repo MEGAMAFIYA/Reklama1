@@ -37,6 +37,8 @@ from telegram.ext import (
 import cancel_registry
 import config
 import render_keepalive
+import telegram_mtproto
+import storage
 from config import TELEGRAM_TOKEN
 from handlers import ads, developer, mention_dispatch
 
@@ -139,6 +141,16 @@ async def _post_init(application):
         except Exception as e:
             logger.warning("/developer buyrug'ini admin (%s) uchun o'rnatishda xato: %s", admin_id, e)
 
+    # Obunachilarga faqat /reklama ko'rsatiladi; adminlar /developer menyusini oladi.
+    for subscriber_id in config.SUBSCRIBER_IDS:
+        try:
+            await application.bot.set_my_commands(
+                BOT_COMMANDS + [BotCommand("reklama", "📢 Reklama boshqaruvi")],
+                scope=BotCommandScopeChat(chat_id=subscriber_id),
+            )
+        except Exception as e:
+            logger.warning("/reklama buyrug'ini obunachi (%s) uchun o'rnatishda xato: %s", subscriber_id, e)
+
     # ☁️ Deploy xabarnomasi: tugamagan deploy kuzatuvlarini qayta tiklaymiz.
     try:
         developer.resume_render_deploy_notifications(application)
@@ -161,9 +173,22 @@ async def _post_init(application):
 async def _start_cmd(update: Update, context):
     user = update.effective_user
     if user and user.id in config.ADMIN_IDS:
-        await update.message.reply_text("👋 Salom! Boshqaruv paneli uchun /developer ni yuboring.")
+        await update.message.reply_text("👋 Salom! To'liq boshqaruv paneli uchun /developer ni yuboring.")
+    elif user and user.id in config.SUBSCRIBER_IDS:
+        if storage.get_subscription(user.id).get("status") == "active":
+            await update.message.reply_text("👋 Salom! Reklama xizmatidan foydalanish uchun /reklama ni yuboring.")
+        else:
+            await update.message.reply_text("👋 Salom! Obunangiz hali faol emas. Bot egasi ruxsat bergach /reklama ishlaydi.")
     else:
-        await update.message.reply_text("👋 Salom! Bu bot hozircha faqat administratorlar uchun ishlaydi.")
+        await update.message.reply_text(
+            "👋 Salom!\n\n"
+            "🚕 TEZ TAXI SMS xizmatidan foydalanish uchun obuna bo'ling.\n"
+            "💬 <b>Obuna bo'lish uchun adminga bog'laning.</b>",
+            parse_mode="HTML",
+            reply_markup=telegram.InlineKeyboardMarkup([[
+                telegram.InlineKeyboardButton("👨‍💻 Adminga bog'lanish", url="https://t.me/UZARMYDavron")
+            ]]),
+        )
 
 
 async def _cancel_cmd(update: Update, context):
@@ -249,6 +274,96 @@ class CancellableApplication(Application):
                 cancel_registry.untrack(chat_id, user_id, task)
 
 
+async def _subscriber_ads_entry(update, context):
+    user = update.effective_user
+    subscriber = config.subscriber_for_user(user.id) if user else None
+    if not subscriber:
+        await update.message.reply_text("🚫 Siz OBUNA(n) ro'yxatida emassiz.")
+        return ConversationHandler.END
+    if storage.get_subscription(user.id).get("status") != "active":
+        await update.message.reply_text("⛔ Obunangiz faol emas. Bot egasi obunani faollashtirishi kerak.")
+        return ConversationHandler.END
+    context.user_data.clear()
+    context.user_data["ad_account_idx"] = int(subscriber["client_idx"])
+    # Akkaunt mavjudligini va egasini tekshirish; boshqa sessiyaga fallback yo'q.
+    from handlers import ads as ads_ui
+    try:
+        client = await telegram_mtproto.get_client(int(subscriber["client_idx"]))
+        me = await client.get_me()
+        if int(me.id) != int(user.id):
+            raise RuntimeError("ENV OBUNA ID ushbu TELEGRAM_SESSION egasiga mos emas.")
+    except Exception as exc:
+        logger.warning("SUBSCRIBER_SESSION_CHECK_FAILED user_id=%s account=%s error=%s: %s",
+                       user.id, subscriber["number"], type(exc).__name__, exc)
+        await update.message.reply_text(
+            "⛔ Sizga biriktirilgan Telegram akkaunt ulanmagan yoki ID mos emas. "
+            "Yordam olish uchun admin bilan bog'laning.",
+            reply_markup=telegram.InlineKeyboardMarkup([[
+                telegram.InlineKeyboardButton("👨‍💻 Adminga bog'lanish", url="https://t.me/UZARMYDavron")
+            ]]),
+        )
+        return ConversationHandler.END
+    msg = await update.message.reply_text(
+        ads_ui.menu_text(user.id), reply_markup=ads_ui.menu_keyboard(user.id), parse_mode="HTML"
+    )
+    context.user_data["dev_msg"] = (msg.chat_id, msg.message_id)
+    return developer.DEV_MENU
+
+
+async def _subscriber_ads_callback(update, context):
+    query = update.callback_query
+    await query.answer()
+    user = update.effective_user
+    subscriber = config.subscriber_for_user(user.id) if user else None
+    if (not subscriber or context.user_data.get("ad_account_idx") != int(subscriber["client_idx"])
+            or storage.get_subscription(user.id).get("status") != "active"):
+        await query.edit_message_text("⛔ Obuna faol emas yoki ruxsat yo'q. /reklama buyrug'ini qayta yuboring.")
+        return ConversationHandler.END
+    parts = (query.data or "").split(":")
+    action = parts[1] if len(parts) > 1 else ""
+    if action == "menu":
+        action = "ads"
+        parts[1] = "ads"
+    if action not in ("adsmin", "adssec", "adsok"):
+        context.user_data.pop("dev_action", None)
+    return await ads.handle_dev_callback(action, parts, update, context, query,
+                                         developer.DEV_MENU, developer.DEV_WAIT_TEXT)
+
+
+async def _subscriber_ads_text(update, context):
+    user = update.effective_user
+    subscriber = config.subscriber_for_user(user.id) if user else None
+    if (not subscriber or context.user_data.get("ad_account_idx") != int(subscriber["client_idx"])
+            or storage.get_subscription(user.id).get("status") != "active"):
+        return ConversationHandler.END
+    action = context.user_data.get("dev_action") or {}
+    if not str(action.get("type", "")).startswith("ads_"):
+        return developer.DEV_MENU
+    try:
+        await update.message.delete()
+    except Exception:
+        pass
+    return await ads.handle_dev_text(action, update, context, developer.DEV_MENU, developer.DEV_WAIT_TEXT)
+
+
+def build_subscriber_ads_conv():
+    """Obunachilar uchun izolyatsiyalangan reklama suhbat oqimi."""
+    return ConversationHandler(
+        entry_points=[CommandHandler("reklama", _subscriber_ads_entry)],
+        states={
+            developer.DEV_MENU: [CallbackQueryHandler(_subscriber_ads_callback, pattern=r"^dev:(?:ads.*|menu)$")],
+            developer.DEV_WAIT_TEXT: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, _subscriber_ads_text),
+                MessageHandler(filters.PHOTO, _subscriber_ads_text),
+                CallbackQueryHandler(_subscriber_ads_callback, pattern=r"^dev:(?:ads.*|menu)$"),
+            ],
+        },
+        fallbacks=[CommandHandler("cancel", developer.cancel)],
+        name="subscriber_ads_conv",
+        allow_reentry=True,
+    )
+
+
 def build_developer_conv():
     """👨‍💻 /developer — faqat adminlar uchun (ruxsat handlers/developer.py ichida tekshiriladi)."""
     return ConversationHandler(
@@ -259,6 +374,7 @@ def build_developer_conv():
             ],
             developer.DEV_WAIT_TEXT: [
                 MessageHandler(filters.TEXT & ~filters.COMMAND, developer.on_text),
+                MessageHandler(filters.PHOTO, developer.on_text),
                 CallbackQueryHandler(developer.on_callback, pattern="^dev:"),
             ],
             developer.DEV_WAIT_ENVPDF: [
@@ -312,6 +428,7 @@ def main():
     app.add_handler(CommandHandler("start", _start_cmd))
     app.add_handler(CommandHandler("cancel", _cancel_cmd))
     app.add_handler(CallbackQueryHandler(_cancel_cb, pattern=r"^cancel:all$"))
+    app.add_handler(build_subscriber_ads_conv())
     app.add_handler(build_developer_conv())
 
     # Reklama: akkaunt "@Bot ad:<id>" inline so'rovini bajaradi.
